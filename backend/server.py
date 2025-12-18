@@ -2,8 +2,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from openai import OpenAI
 import os
+import numpy as np
+from functools import lru_cache
 
 client = OpenAI()
+
+AGENT_MEMORY = []
+PENDING_REQUESTS = {}
+
 
 def call_gpt(file, question, code, startLine, endLine):
     repo_root = os.path.dirname(file)
@@ -11,7 +17,7 @@ def call_gpt(file, question, code, startLine, endLine):
     print("=== RETRIEVAL DEBUG ===")
     print("Repo root:", repo_root)
 
-    context_chunks = retrieve_context(
+    context_chunks = retrieve_context_semantic(
         repo_root=repo_root,
         query=question,
         k=5
@@ -76,10 +82,12 @@ Schema:
   ]
 }
 
-Rules:
-- replacement must be the FULL final text for the range
-- do NOT repeat original code unless intentionally unchanged
-- line numbers are inclusive
+CRITICAL RULES (MUST FOLLOW EXACTLY):
+- The replacement field REPLACES the selected lines entirely.
+- The original code in the selected range will be REMOVED.
+- DO NOT include any original lines unless they are intentionally modified.
+- DO NOT duplicate existing code.
+- If no change is required for a line, OMIT it entirely.
 """
 
 def validate_response(resp):
@@ -124,22 +132,77 @@ def keyword_score(chunk, query):
         score += chunk.lower().count(word)
     return score
 
-def retrieve_context(repo_root, query, k=5):
-    files = walk_repo(repo_root, extensions=[".py", ".ts", ".js"])
-    scored = []
+@lru_cache(maxsize=1)
+def build_index(repo_root):
+    chunks = []
 
+    files = walk_repo(repo_root, extensions=[".py", ".ts", ".js"])
     for path in files:
         text = read_file(path)
         for chunk in chunk_text(text):
-            score = keyword_score(chunk, query)
-            if score > 0:
-                scored.append((score, path, chunk))
+            chunks.append((path, chunk))
+
+    embeddings = client.embeddings.create(
+        model="text-embedding-3-large",
+        input=[chunk for _, chunk in chunks]
+    )
+
+    vectors = [np.array(e.embedding) for e in embeddings.data]
+    return chunks, vectors
+
+def cosine(a, b):
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+def retrieve_context_semantic(repo_root, query, k=5):
+    chunks, vectors = build_index(repo_root)
+
+    query_vec = np.array(
+        client.embeddings.create(
+            model="text-embedding-3-large",
+            input=query
+        ).data[0].embedding
+    )
+
+    scored = [
+        (cosine(query_vec, vec), path, chunk)
+        for (path, chunk), vec in zip(chunks, vectors)
+    ]
 
     scored.sort(reverse=True)
     return scored[:k]
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path == "/feedback":
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
+            data = json.loads(body.decode("utf-8"))
+
+            request_id = data["request_id"]
+            applied = data["applied"]
+
+            if request_id not in PENDING_REQUESTS:
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            entry = PENDING_REQUESTS.pop(request_id)
+
+            AGENT_MEMORY.append({
+                "file": entry["file"],
+                "question": entry["question"],
+                "edits": entry["edits"],
+                "applied": applied
+            })
+
+            print("MEMORY UPDATED:", AGENT_MEMORY[-1])
+            print("MEMORY SIZE:", len(AGENT_MEMORY))
+
+            self.send_response(200)
+            self.end_headers()
+            return
+
+
         if self.path != "/ask":
             self.send_response(404)
             self.end_headers()
@@ -185,7 +248,19 @@ class Handler(BaseHTTPRequestHandler):
             }, indent=2).encode("utf-8"))
             return
 
-        response = gpt_response
+        request_id = str(len(PENDING_REQUESTS) + 1)
+
+        PENDING_REQUESTS[request_id] = {
+            "file": data["file"],
+            "question": data["question"],
+            "edits": gpt_response["edits"]
+        }
+
+        response = {
+            **gpt_response,
+            "request_id": request_id
+        }
+
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

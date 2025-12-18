@@ -11,6 +11,7 @@ interface RepoAgentEdit {
 interface RepoAgentResponse {
     explanation: string;
     edits: RepoAgentEdit[];
+    request_id: string;
 }
 
 let outputChannel: vscode.OutputChannel;
@@ -158,7 +159,17 @@ export function activate(context: vscode.ExtensionContext) {
 
 			// Apply edits if user confirmed
 
-			if (choice !== "Apply") {return;}
+			if (choice !== "Apply") {
+				 await fetch("http://localhost:8000/feedback", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						request_id: result.request_id,
+						applied: false
+					})
+				});
+				return;
+			}
 
 			const edit = new vscode.WorkspaceEdit();
 
@@ -171,7 +182,27 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 
 			const ok = await vscode.workspace.applyEdit(edit);
-			if (!ok) {vscode.window.showErrorMessage("Failed to apply edits");}
+			if (!ok) {
+				vscode.window.showErrorMessage("Failed to apply edits");
+				await fetch("http://localhost:8000/feedback", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						request_id: result.request_id,
+						applied: false
+					})
+				});
+				return;
+			}
+
+			await fetch("http://localhost:8000/feedback", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					request_id: result.request_id,
+					applied: true
+				})
+			});
 
 			await vscode.commands.executeCommand(
 				"workbench.action.closeActiveEditor"
